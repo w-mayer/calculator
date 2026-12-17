@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# vba_audit - finds cleanup candidates in exported Access code.
+# Run from the repo root:   bash vba_audit.txt
+# It only READS your files. Output goes to ../vba_audit_report.txt
+# Folders scanned: mods qrys frms, plus mcrs and rpts if they exist.
+# No internet, no installs: uses tools that ship with Git Bash.
+
+out=../vba_audit_report.txt
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+dirs=(); for d in mods qrys frms mcrs rpts; do [ -d "$d" ] && dirs+=("$d"); done
+[ ${#dirs[@]} -eq 0 ] && { echo "Run this from the folder that contains mods/"; exit 1; }
+
+# Clean copies: Access often exports UTF-16, which normal searches miss.
+# Also rejoins long quoted text that Access splits across lines.
+files=(); i=0
+while IFS= read -r f; do
+  i=$((i+1)); t="$tmp/$i"; echo "$f" > "$t"
+  tr -d '\000\r' < "$f" | LC_ALL=C gawk -v code="$([[ ${f,,} =~ \.(bas|cls)$ ]] && echo 1)" '
+    /^CodeBehindForm/ {code=1}
+    !code && /^[ \t]*".*"[ \t]*$/ && prev ~ /"[ \t]*$/ {
+      sub(/"[ \t]*$/,"",prev); sub(/^[ \t]*"/,""); prev=prev $0; pad++; next}
+    NR>1 {print prev; while(pad>0){print "";pad--}}
+    {prev=$0} END {print prev}' >> "$t"
+  files+=("$t")
+done < <(find "${dirs[@]}" -type f \( -iname '*.bas' -o -iname '*.cls' -o -iname '*.txt' \) | sort)
+
+LC_ALL=C gawk '
+function nocomment(s,  i,c,q){ if (s ~ /^[ \t]*[Rr][Ee][Mm]([ \t]|$)/) return ""
+  if (!index(s,"\047")) return s
+  for(i=1;i<=length(s);i++){c=substr(s,i,1); if(c=="\"")q=!q; else if(c=="\047"&&!q)return substr(s,1,i-1)} return s}
+function nostr(s){gsub(/"[^"]*"/,"\"\"",s); return s}
+function title(t){printf "\n\n=== %s ===\n",t}
+FNR==1 { file=$0; pass[file]++; second=(pass[file]==2); ismod=(tolower(file)~/\.(bas|cls)$/); code=ismod; cur=""; 
+         if(!second){nf++; fname[nf]=file; mod[file]=ismod}; next }
+{ ln=FNR-1; raw=$0 }
+!second { total[file]=ln }
+!code { if (raw ~ /^CodeBehindForm/) {code=1; next}
+        if (second) scan(raw,"[form/query] " file); next }
+{ s=nocomment(raw); l=tolower(s)
+  if (!second && l ~ /^[ \t]*option explicit/) explicit[file]=1
+  if (cur=="" && match(l,/^[ \t]*((public|private|friend|static)[ \t]+)*(sub|function|property[ \t]+(get|let|set))[ \t]+[a-z_][a-z0-9_]*/)) {
+    h=substr(l,RSTART,RLENGTH); sub(/.*[ \t]/,"",h); cur=h; id=file SUBSEP h; start=ln
+    if(!second){ if(!(id in at)){at[id]=ln; if(ismod){np++; pid[np]=id; pn[id]=h; pf[id]=file; defs[h]++; where[h]=where[h] "\n      " file ":" ln}}
+                 orig=substr(s,RSTART,RLENGTH); sub(/.*[ \t]/,"",orig); show[id]=orig } }
+  if (!second && cur!="") {
+    len[id]=ln-start+1; x=nostr(l)
+    if (x ~ /on error resume next/) risk["On Error Resume Next (hides errors)"]=risk["On Error Resume Next (hides errors)"] "\n  " file ":" ln "  " show[id]
+    if (x ~ /(=|<>)[ \t]*null([^a-z0-9_]|$)/ && x ~ /(^|[^a-z])(if|elseif|while|until)[ \t(]/) risk["Compares with Null (never true; use IsNull)"]=risk["Compares with Null (never true; use IsNull)"] "\n  " file ":" ln "  " show[id]
+    if (x ~ /setwarnings[ \t(]+false/) woff[id]=ln; if (x ~ /setwarnings[ \t(]+true/) won[id]=1
+    if (l ~ /new[ \t]+excel\.application|createobject\([ \t]*"excel\.application/) xl[id]=ln; if (x ~ /\.quit([^a-z]|$)/) quit[id]=1
+    if (ismod) { k=x; k=l; gsub(/[ \t]+/," ",k); sub(/^ /,"",k); sub(/ $/,"",k); gsub(cur,"@self",k)
+      if (length(k)>=12 && k !~ /^(dim|end|exit|on error|set [a-z0-9_]+ = nothing|docmd\.setwarnings|resume|msgbox error)/ && !((id,k) in seen)) { seen[id,k]=1; n[id]++; has[k]=has[k] "\001" id; cnt[k]++ } } }
+  if (second) scan(s, cur=="" ? "[module level] " file : id)
+  if (l ~ /^[ \t]*end (sub|function|property)/) cur="" }
+function scan(s,from,  a,m,j,w){ m=split(tolower(s),a,/[^a-z0-9_]+/)
+  for(j=1;j<=m;j++){w=a[j]; if((w in defs) && !(index(from,SUBSEP) && substr(from,index(from,SUBSEP)+1)==w)){ uses[w]++; if(!((w,from) in ed)){ed[w,from]=1; callers[w]=callers[w] "\001" from}}}}
+END {
+  print "VBA audit. These are leads to check, not a list to delete."
+  title("FILE SIZES (lines)"); for(i=1;i<=nf;i++) if(mod[fname[i]]) printf "  %6d  %s%s\n",total[fname[i]],fname[i],(fname[i] in explicit)?"":"   <-- no Option Explicit"
+  # dead = nobody calls it, or only dead code calls it
+  do { ch=0; for(i=1;i<=np;i++){id=pid[i]; if(id in dead)continue; live=0; m=split(callers[pn[id]],c,"\001")
+       for(j=2;j<=m;j++) if(!(c[j] in dead)) live=1; if(!live){dead[id]=uses[pn[id]]?2:1; ch=1} } } while(ch)
+  title("1. NO CALLER FOUND (check macros, reports, Immediate window use first)")
+  for(i=1;i<=np;i++) if(dead[pid[i]]==1){nd++; dl+=len[pid[i]]; printf "  %5d lines  %s:%d  %s\n",len[pid[i]],pf[pid[i]],at[pid[i]],show[pid[i]]}
+  title("2. ONLY CALLED BY CODE THAT HAS NO CALLER")
+  for(i=1;i<=np;i++) if(dead[pid[i]]==2){nd++; dl+=len[pid[i]]; printf "  %5d lines  %s:%d  %s\n",len[pid[i]],pf[pid[i]],at[pid[i]],show[pid[i]]}
+  printf "\n  Total for 1 and 2: %d of %d procedures, %d lines\n",nd,np,dl
+  title("3. LOOK-ALIKES (share 60%+ of their lines)")
+  for(k in has) if(cnt[k]>1 && cnt[k]<=25){m=split(has[k],c,"\001"); for(i=2;i<m;i++)for(j=i+1;j<=m;j++)pair[c[i] "\001" c[j]]++}
+  for(p in pair){split(p,c,"\001"); mn=n[c[1]]<n[c[2]]?n[c[1]]:n[c[2]]; if(pair[p]>=4 && pair[p]/mn>=.6) row[++r]=sprintf("%03d%%  %3d shared lines  %s (%s:%d)  ~  %s (%s:%d)",100*pair[p]/mn,pair[p],show[c[1]],pf[c[1]],at[c[1]],show[c[2]],pf[c[2]],at[c[2]])}
+  m=asort(row); for(i=m;i>=1;i--){x=row[i]; sub(/^0+/,"",x); print "  " x}
+  title("4. SAME NAME IN MORE THAN ONE PLACE"); for(w in defs) if(defs[w]>1) print "  " w where[w]
+  title("5. LOGIC ERROR SUSPECTS"); for(w in risk) print w ":" risk[w] "\n"
+  print "Turns warnings off, never back on:"; for(w in woff) if(!won[w]){split(w,c,SUBSEP); print "  " c[1] ":" woff[w] "  " show[w]}
+  print "\nOpens Excel, never quits it (leaves Excel running):"; for(w in xl) if(!quit[w]){split(w,c,SUBSEP); print "  " c[1] ":" xl[w] "  " show[w]}
+  title("6. LONGEST PROCEDURES"); delete row; r=0; for(i=1;i<=np;i++) row[++r]=sprintf("%6d lines  %s:%d  %s",len[pid[i]],pf[pid[i]],at[pid[i]],show[pid[i]])
+  m=asort(row); for(i=m;i>=1&&i>m-20;i--) print "  " row[i]
+}' "${files[@]}" "${files[@]}" > "$out"
+echo "Done. Open the report: $out"
